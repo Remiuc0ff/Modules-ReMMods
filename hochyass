@@ -82,6 +82,12 @@ class AutoCommentMod(loader.Module):
     def _save_channels(self, channels: dict):
         self.set("channels", channels)
 
+    @staticmethod
+    def _extract_html_args(message: Message) -> str:
+        text = message.text or ""
+        parts = text.split(maxsplit=1)
+        return parts[1].strip() if len(parts) > 1 else ""
+
     @loader.command()
     async def acadd(self, message: Message):
         """<@канал / ссылка / ID> — добавить канал для автокомментирования"""
@@ -179,7 +185,7 @@ class AutoCommentMod(loader.Module):
         if not await self._check_sub(message):
             return
 
-        args_html = utils.get_args_html(message).strip()
+        args_html = self._extract_html_args(message)
         reply = await message.get_reply_message()
 
         if not args_html and not reply:
@@ -221,7 +227,6 @@ class AutoCommentMod(loader.Module):
                 parse_mode="html",
             )
         except MsgIdInvalidError:
-            # Telegram мог не успеть переслать пост в чат комментариев — пробуем ещё раз
             await asyncio.sleep(3)
             try:
                 await self.client.send_message(
