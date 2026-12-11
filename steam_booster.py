@@ -94,6 +94,12 @@ class SteamBoosterMod(loader.Module):
                     validator=loader.validators.Integer()
                 ),
             ),
+            loader.ConfigValue(
+                "auto_resume",
+                True,
+                "Автозапуск накрутки после перезагрузки юзербота",
+                validator=loader.validators.Boolean(),
+            ),
         )
         self._client = None
         self._task = None
@@ -101,9 +107,39 @@ class SteamBoosterMod(loader.Module):
         self._start_time = None
         self._active_apps = []
         self._code_future = None
+        self._tg_client = None
 
     async def client_ready(self, client, db):
+        self._tg_client = client
         self._db = db
+        state = self._get_state()
+        if (
+            self.config["auto_resume"]
+            and state.get("active")
+            and self.config["username"].strip()
+            and self.config["password"]
+        ):
+            app_ids = state.get("app_ids") or list(self.config["app_ids"])
+            if app_ids:
+                await self._start_booster(app_ids[:32], message=None)
+
+    def _get_state(self) -> dict:
+        if not hasattr(self, "_db"):
+            return {}
+        raw = self._db.get(self.strings["name"], "state", {})
+        return raw if isinstance(raw, dict) else {}
+
+    def _set_state(self, active: bool, app_ids: list[int] | None = None):
+        if not hasattr(self, "_db"):
+            return
+        self._db.set(
+            self.strings["name"],
+            "state",
+            {
+                "active": active,
+                "app_ids": list(app_ids) if app_ids is not None else list(self._active_apps),
+            },
+        )
 
     def _get_sessions(self) -> dict:
         raw = self._db.get(self.strings["name"], "sessions", {}) if hasattr(self, "_db") else {}
@@ -141,19 +177,23 @@ class SteamBoosterMod(loader.Module):
         if sessions.pop(username.lower(), None) is not None:
             self._db.set(self.strings["name"], "sessions", sessions)
 
-    async def _check_sub(self, message) -> bool:
+    async def _is_subscribed(self, tg_client) -> bool:
         try:
-            me = await message.client.get_me()
-            res = await message.client(
+            me = await tg_client.get_me()
+            res = await tg_client(
                 GetParticipantRequest(channel=CHANNEL, participant=me.id)
             )
-            if isinstance(res.participant, (ChannelParticipantLeft, ChannelParticipantBanned)):
-                await utils.answer(message, self.strings["not_sub"])
-                return False
-            return True
+            return not isinstance(
+                res.participant, (ChannelParticipantLeft, ChannelParticipantBanned)
+            )
         except (UserNotParticipantError, Exception):
-            await utils.answer(message, self.strings["not_sub"])
             return False
+
+    async def _check_sub(self, message) -> bool:
+        if await self._is_subscribed(message.client):
+            return True
+        await utils.answer(message, self.strings["not_sub"])
+        return False
 
     async def _cleanup(self):
         self._running = False
@@ -204,13 +244,20 @@ class SteamBoosterMod(loader.Module):
         await client.login(**kw)
         self._save_session(username, client)
 
-    @loader.command(ru_doc="[app_id ...] — Запустить накрутку часов в Steam")
-    async def steamstart(self, message):
-        """[app_id ...] - Start idling Steam games"""
-        if not await self._check_sub(message):
-            return
-        if self._running:
-            await utils.answer(message, self.strings["already_running"])
+    async def _notify(self, message, text: str):
+        if message is not None:
+            await utils.answer(message, text)
+        elif self._tg_client is not None:
+            try:
+                await self._tg_client.send_message("me", text)
+            except Exception:
+                pass
+
+    async def _start_booster(self, app_ids: list[int], message=None):
+        tg_client = message.client if message is not None else self._tg_client
+        if tg_client is None or not await self._is_subscribed(tg_client):
+            if message is not None:
+                await utils.answer(message, self.strings["not_sub"])
             return
 
         username = self.config["username"].strip()
@@ -218,7 +265,82 @@ class SteamBoosterMod(loader.Module):
         secret = self.config["shared_secret"].strip() or None
 
         if not username or not password:
-            await utils.answer(message, self.strings["no_creds"])
+            if message is not None:
+                await utils.answer(message, self.strings["no_creds"])
+            return
+
+        await self._cleanup()
+        if message is not None:
+            await utils.answer(message, self.strings["starting"])
+
+        client = steam.Client()
+        self._client = client
+        self._active_apps = app_ids[:32]
+        self._set_state(True, self._active_apps)
+
+        async def _ainput(prompt: str = "") -> str:
+            self._code_future = asyncio.get_running_loop().create_future()
+            if message is not None:
+                await message.client.send_message(
+                    message.peer_id,
+                    self.strings["need_code"],
+                    reply_to=message.id,
+                )
+            elif self._tg_client is not None:
+                await self._tg_client.send_message("me", self.strings["need_code"])
+            return await asyncio.wait_for(self._code_future, timeout=180)
+
+        if hasattr(steam, "utils") and hasattr(steam.utils, "ainput"):
+            steam.utils.ainput = _ainput
+        if steam_http and hasattr(steam_http, "ainput"):
+            steam_http.ainput = _ainput
+
+        @client.event
+        async def on_ready():
+            try:
+                self._save_session(username, client)
+                await self._set_apps(client, self._active_apps)
+                self._running = True
+                self._start_time = time.time()
+                self._set_state(True, self._active_apps)
+                if message is not None:
+                    await utils.answer(
+                        message,
+                        self.strings["started"].format(", ".join(map(str, self._active_apps))),
+                    )
+            except Exception as e:
+                await self._notify(
+                    message,
+                    self.strings["error"].format(utils.escape_html(_fmt_err(e))),
+                )
+
+        async def _run():
+            try:
+                await self._login(client, username, password, secret)
+            except asyncio.TimeoutError:
+                await self._notify(
+                    message,
+                    self.strings["error"].format("Время ожидания кода истекло (3 мин)."),
+                )
+                await self._cleanup()
+            except asyncio.CancelledError:
+                await self._cleanup()
+            except Exception as e:
+                await self._notify(
+                    message,
+                    self.strings["error"].format(utils.escape_html(_fmt_err(e))),
+                )
+                await self._cleanup()
+
+        self._task = asyncio.create_task(_run())
+
+    @loader.command(ru_doc="[app_id ...] — Запустить накрутку часов в Steam")
+    async def steamstart(self, message):
+        """[app_id ...] - Start idling Steam games"""
+        if not await self._check_sub(message):
+            return
+        if self._running:
+            await utils.answer(message, self.strings["already_running"])
             return
 
         args = utils.get_args(message)
@@ -235,63 +357,7 @@ class SteamBoosterMod(loader.Module):
             await utils.answer(message, self.strings["no_games"])
             return
 
-        await self._cleanup()
-        await utils.answer(message, self.strings["starting"])
-
-        client = steam.Client()
-        self._client = client
-        self._active_apps = app_ids[:32]
-
-        async def _ainput(prompt: str = "") -> str:
-            self._code_future = asyncio.get_running_loop().create_future()
-            await message.client.send_message(
-                message.peer_id,
-                self.strings["need_code"],
-                reply_to=message.id,
-            )
-            return await asyncio.wait_for(self._code_future, timeout=180)
-
-        if hasattr(steam, "utils") and hasattr(steam.utils, "ainput"):
-            steam.utils.ainput = _ainput
-        if steam_http and hasattr(steam_http, "ainput"):
-            steam_http.ainput = _ainput
-
-        @client.event
-        async def on_ready():
-            try:
-                self._save_session(username, client)
-                await self._set_apps(client, self._active_apps)
-                self._running = True
-                self._start_time = time.time()
-                await utils.answer(
-                    message,
-                    self.strings["started"].format(", ".join(map(str, self._active_apps))),
-                )
-            except Exception as e:
-                await utils.answer(
-                    message,
-                    self.strings["error"].format(utils.escape_html(_fmt_err(e))),
-                )
-
-        async def _run():
-            try:
-                await self._login(client, username, password, secret)
-            except asyncio.TimeoutError:
-                await utils.answer(
-                    message,
-                    self.strings["error"].format("Время ожидания кода истекло (3 мин)."),
-                )
-                await self._cleanup()
-            except asyncio.CancelledError:
-                await self._cleanup()
-            except Exception as e:
-                await utils.answer(
-                    message,
-                    self.strings["error"].format(utils.escape_html(_fmt_err(e))),
-                )
-                await self._cleanup()
-
-        self._task = asyncio.create_task(_run())
+        await self._start_booster(app_ids, message=message)
 
     @loader.command(ru_doc="<код> — Ввести код Steam Guard / 2FA")
     async def steamcode(self, message):
@@ -314,6 +380,7 @@ class SteamBoosterMod(loader.Module):
         """Stop idling Steam games"""
         if not await self._check_sub(message):
             return
+        self._set_state(False)
         if not self._running and not self._client:
             await utils.answer(message, self.strings["not_running"])
             return
