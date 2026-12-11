@@ -1,15 +1,24 @@
-# meta developer: @remiuc
+# meta developer: @ReMMods
 # meta banner: https://github.com/Remiuc0ff/ii-bot-tupa/blob/main/1794942621637.jpg?raw=true
 # scope: hikka_heroku
 # scope: hikka_min 1.0.0
 
-import time
 import datetime
 import re
+import time
 from zoneinfo import ZoneInfo
-from hikkatl.types import Message
+
+from hikkatl.errors.rpcerrorlist import UserNotParticipantError
+from hikkatl.tl.functions.channels import GetParticipantRequest
 from hikkatl.tl.functions.users import GetFullUserRequest
+from hikkatl.tl.types import (
+    ChannelParticipantBanned,
+    ChannelParticipantLeft,
+    Message,
+)
 from .. import loader, utils
+
+CHANNEL = "ReMMods"
 
 
 @loader.tds
@@ -18,6 +27,7 @@ class AutoResponderMod(loader.Module):
 
     strings = {
         "name": "AutoResponder",
+        "not_sub": "<b>❌ Для использования модуля подпишитесь на канал @ReMMods</b>",
         "toggle_on": "<emoji document_id=5409234309691244951>✅</emoji> <b>Автоответчик по графику включен.</b>",
         "toggle_off": "<emoji document_id=5408830797513784663>🚫</emoji> <b>Автоответчик выключен.</b>",
         "status_info": (
@@ -94,11 +104,36 @@ class AutoResponderMod(loader.Module):
         )
         self._cache = None
         self._cache_ts = 0
+        self._sub_cache = False
+        self._sub_cache_ts = 0
 
     async def client_ready(self, client, db):
         self._client = client
         self._db = db
         self._me = await client.get_me()
+
+    async def _is_subscribed(self) -> bool:
+        now = time.time()
+        if now - self._sub_cache_ts < 300:
+            return self._sub_cache
+        try:
+            res = await self._client(
+                GetParticipantRequest(channel=CHANNEL, participant=self._me.id)
+            )
+            ok = not isinstance(
+                res.participant, (ChannelParticipantLeft, ChannelParticipantBanned)
+            )
+        except (UserNotParticipantError, Exception):
+            ok = False
+        self._sub_cache = ok
+        self._sub_cache_ts = now
+        return ok
+
+    async def _check_sub(self, message: Message) -> bool:
+        if await self._is_subscribed():
+            return True
+        await utils.answer(message, self.strings["not_sub"])
+        return False
 
     def _get_replied_users(self) -> list:
         return self._db.get("AutoResponder", "replied_users", [])
@@ -140,7 +175,6 @@ class AutoResponderMod(loader.Module):
         return " ".join(parts) if parts else "менее 1 мин."
 
     async def _analyze_schedule(self) -> dict:
-        """Проверяет график из профиля (Telegram Business или Bio)"""
         now_ts = time.time()
         if self._cache and (now_ts - self._cache_ts < 60):
             return self._cache
@@ -283,6 +317,8 @@ class AutoResponderMod(loader.Module):
     @loader.command(ru_doc="[status] — Включить/выключить автоответчик или проверить статус")
     async def away(self, message: Message):
         """Включить/выключить автоответчик или проверить текущий статус графика (.away status)"""
+        if not await self._check_sub(message):
+            return
         args = utils.get_args_raw(message).lower().strip()
 
         if args in ("status", "статус", "info"):
@@ -316,6 +352,8 @@ class AutoResponderMod(loader.Module):
     @loader.command(ru_doc="Посмотреть предпросмотр того, как выглядит сообщение автоответчика")
     async def awaytest(self, message: Message):
         """Предпросмотр сообщения автоответчика прямо сейчас"""
+        if not await self._check_sub(message):
+            return
         self._cache = None
         info = await self._analyze_schedule()
         await utils.answer(message, self._build_response(info))
@@ -323,6 +361,8 @@ class AutoResponderMod(loader.Module):
     @loader.command(ru_doc="Принудительно включить/выключить режим «Оффлайн» вне зависимости от графика")
     async def awayforce(self, message: Message):
         """Принудительный режим Оффлайн (если вы отошли в рабочее время)"""
+        if not await self._check_sub(message):
+            return
         curr = self._db.get("AutoResponder", "force_offline", False)
         new_val = not curr
         self._db.set("AutoResponder", "force_offline", new_val)
@@ -335,6 +375,8 @@ class AutoResponderMod(loader.Module):
     @loader.command(ru_doc="[пользователь/реплай/list] — Добавить или убрать человека из белого списка (игнора)")
     async def awayignore(self, message: Message):
         """Управление белым списком: кому автоответчик никогда не будет отвечать"""
+        if not await self._check_sub(message):
+            return
         args = utils.get_args_raw(message).strip()
         whitelist = self._get_whitelist()
 
@@ -390,6 +432,8 @@ class AutoResponderMod(loader.Module):
     @loader.command(ru_doc="Сбросить список тех, кому бот уже ответил, и обновить кэш графика из профиля")
     async def awayreset(self, message: Message):
         """Сбросить список отвеченных пользователей и принудительно обновить график"""
+        if not await self._check_sub(message):
+            return
         self._cache = None
         self._clear_replied_users()
         await utils.answer(message, self.strings["cache_cleared"])
@@ -407,6 +451,9 @@ class AutoResponderMod(loader.Module):
             return
 
         if message.sender_id in self._get_whitelist():
+            return
+
+        if not await self._is_subscribed():
             return
 
         sender = await message.get_sender()
