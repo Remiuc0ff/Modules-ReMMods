@@ -1,4 +1,5 @@
 # meta developer: @ReMMods
+# meta banner: https://raw.githubusercontent.com/Remiuc0ff/ii-bot-tupa/main/1796996256521.jpg
 # requires: steamio
 
 import asyncio
