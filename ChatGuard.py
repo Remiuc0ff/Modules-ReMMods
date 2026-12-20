@@ -1,4 +1,4 @@
-# meta developer: @remiuc
+# meta developer: @KaguraReMM
 
 import re
 from .. import loader, utils
