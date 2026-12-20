@@ -2,6 +2,7 @@
 # meta banner: https://github.com/KaguraReMM/presidential/raw/refs/heads/main/1797771578206.jpg
 
 import re
+import time
 from .. import loader, utils
 from telethon.tl.types import ChatBannedRights, DocumentAttributeSticker, InputStickerSetID
 from telethon.tl.functions.channels import EditBannedRequest, GetParticipantRequest
@@ -33,7 +34,7 @@ class ChatGuardMod(loader.Module):
         "pack_added": "Стикерпак добавлен в бан: <code>{}</code>",
         "pack_removed": "Стикерпак убран из бана: <code>{}</code>",
         "pack_list": "Забаненные стикерпаки:\n{}",
-        "reply_sticker": "Ответь этой командой на стикер из нужного пака (или укажи его id)",
+        "reply_sticker": "Ответь этой командой на стикер из нужного пака или укажи его id",
         "not_sub": "Чтобы использовать модуль, подпишись на канал @ReMMods",
     }
 
@@ -42,42 +43,19 @@ class ChatGuardMod(loader.Module):
     _homoglyphs = str.maketrans({
         "a": "а", "b": "в", "c": "с", "e": "е", "h": "н", "k": "к",
         "m": "м", "o": "о", "p": "р", "t": "т", "x": "х", "y": "у",
-        "0": "о", "3": "з", "4": "ч", "6": "б", "ё": "е", "й": "й",
+        "0": "о", "3": "з", "4": "ч", "6": "б", "ё": "е",
     })
 
     def __init__(self):
         self.config = loader.ModuleConfig(
-            loader.ConfigValue(
-                "enabled",
-                True,
-                lambda: self.strings("cfg_enabled"),
-                validator=loader.validators.Boolean(),
-            ),
-            loader.ConfigValue(
-                "action",
-                "none",
-                lambda: self.strings("cfg_action"),
-                validator=loader.validators.Choice(["none", "mute", "ban", "block"]),
-            ),
-            loader.ConfigValue(
-                "links",
-                True,
-                lambda: self.strings("cfg_links"),
-                validator=loader.validators.Boolean(),
-            ),
-            loader.ConfigValue(
-                "mentions",
-                False,
-                lambda: self.strings("cfg_mentions"),
-                validator=loader.validators.Boolean(),
-            ),
-            loader.ConfigValue(
-                "stickers",
-                False,
-                lambda: self.strings("cfg_stickers"),
-                validator=loader.validators.Boolean(),
-            ),
+            loader.ConfigValue("enabled", True, lambda: self.strings("cfg_enabled"), validator=loader.validators.Boolean()),
+            loader.ConfigValue("action", "none", lambda: self.strings("cfg_action"), validator=loader.validators.Choice(["none", "mute", "ban", "block"])),
+            loader.ConfigValue("links", True, lambda: self.strings("cfg_links"), validator=loader.validators.Boolean()),
+            loader.ConfigValue("mentions", False, lambda: self.strings("cfg_mentions"), validator=loader.validators.Boolean()),
+            loader.ConfigValue("stickers", False, lambda: self.strings("cfg_stickers"), validator=loader.validators.Boolean()),
         )
+        self._sub_cache = False
+        self._sub_ts = 0
 
     async def client_ready(self, client, db):
         self.client = client
@@ -88,13 +66,18 @@ class ChatGuardMod(loader.Module):
         self.banned_packs = self.db.get("ChatGuard", "banned_packs", [])
 
     async def _check_sub(self):
+        now = time.time()
+        if self._sub_cache and (now - self._sub_ts < 60):
+            return True
         try:
             await self.client(GetParticipantRequest(self._channel, self.me.id))
-            return True
+            self._sub_cache = True
         except UserNotParticipantError:
-            return False
+            self._sub_cache = False
         except Exception:
-            return True
+            self._sub_cache = True
+        self._sub_ts = now
+        return self._sub_cache
 
     def _save(self):
         self.db.set("ChatGuard", "disabled_chats", self.disabled_chats)
@@ -105,34 +88,33 @@ class ChatGuardMod(loader.Module):
         text = text.lower().translate(self._homoglyphs)
         return re.sub(r"[^a-zа-я0-9]", "", text)
 
-    async def _get_pack_id(self, message):
-        if not message.sticker:
-            return None
+    async def _get_pack_info(self, message, need_name=False):
+        if not message or not message.sticker:
+            return None, None
         for attr in message.sticker.attributes:
             if isinstance(attr, DocumentAttributeSticker) and attr.stickerset:
                 ss = attr.stickerset
                 if hasattr(ss, "id") and hasattr(ss, "access_hash"):
-                    return str(ss.id)
-        return None
-
-    async def _get_pack_name(self, ss):
-        try:
-            res = await self.client(
-                GetStickerSetRequest(
-                    stickerset=InputStickerSetID(id=ss.id, access_hash=ss.access_hash),
-                    hash=0,
-                )
-            )
-            return res.set.short_name
-        except Exception:
-            return str(ss.id)
+                    pid = str(ss.id)
+                    if not need_name:
+                        return pid, None
+                    try:
+                        res = await self.client(
+                            GetStickerSetRequest(
+                                stickerset=InputStickerSetID(id=ss.id, access_hash=ss.access_hash),
+                                hash=0,
+                            )
+                        )
+                        return pid, res.set.short_name
+                    except Exception:
+                        return pid, pid
+        return None, None
 
     @loader.command()
     async def asall(self, message):
         """Включить защиту для всех групп и лс (аргумент off чтобы выключить везде)"""
         if not await self._check_sub():
-            await utils.answer(message, self.strings("not_sub"))
-            return
+            return await utils.answer(message, self.strings("not_sub"))
         args = utils.get_args_raw(message).lower().strip()
         if args == "off":
             self.config["enabled"] = False
@@ -147,8 +129,7 @@ class ChatGuardMod(loader.Module):
     async def astoggle(self, message):
         """Включить или выключить защиту в этом чате"""
         if not await self._check_sub():
-            await utils.answer(message, self.strings("not_sub"))
-            return
+            return await utils.answer(message, self.strings("not_sub"))
         chat_id = message.chat_id
         if chat_id in self.disabled_chats:
             self.disabled_chats.remove(chat_id)
@@ -163,12 +144,10 @@ class ChatGuardMod(loader.Module):
     async def asadd(self, message):
         """Добавить запрещенное слово"""
         if not await self._check_sub():
-            await utils.answer(message, self.strings("not_sub"))
-            return
+            return await utils.answer(message, self.strings("not_sub"))
         args = utils.get_args_raw(message).lower().strip()
         if not args:
-            await utils.answer(message, self.strings("no_args"))
-            return
+            return await utils.answer(message, self.strings("no_args"))
         if args not in self.words:
             self.words.append(args)
             self._save()
@@ -178,12 +157,10 @@ class ChatGuardMod(loader.Module):
     async def asdel(self, message):
         """Удалить запрещенное слово"""
         if not await self._check_sub():
-            await utils.answer(message, self.strings("not_sub"))
-            return
+            return await utils.answer(message, self.strings("not_sub"))
         args = utils.get_args_raw(message).lower().strip()
         if not args:
-            await utils.answer(message, self.strings("no_args"))
-            return
+            return await utils.answer(message, self.strings("no_args"))
         if args in self.words:
             self.words.remove(args)
             self._save()
@@ -195,58 +172,46 @@ class ChatGuardMod(loader.Module):
     async def aslist(self, message):
         """Показать список запрещенных слов"""
         if not await self._check_sub():
-            await utils.answer(message, self.strings("not_sub"))
-            return
+            return await utils.answer(message, self.strings("not_sub"))
         if not self.words:
-            await utils.answer(message, self.strings("empty"))
-            return
-        text = "\n".join([f"- {w}" for w in self.words])
+            return await utils.answer(message, self.strings("empty"))
+        text = "\n".join(f"- {w}" for w in self.words)
         await utils.answer(message, self.strings("list").format(text))
 
     @loader.command()
     async def aspack(self, message):
-        """Добавить стикерпак в бан (ответом на стикер)"""
+        """Добавить стикерпак в бан (ответом на стикер или по id)"""
         if not await self._check_sub():
-            await utils.answer(message, self.strings("not_sub"))
-            return
+            return await utils.answer(message, self.strings("not_sub"))
         reply = await message.get_reply_message()
-        if not reply or not reply.sticker:
-            await utils.answer(message, self.strings("reply_sticker"))
-            return
-        pack_id = None
-        pack_name = None
-        for attr in reply.sticker.attributes:
-            if isinstance(attr, DocumentAttributeSticker) and attr.stickerset:
-                ss = attr.stickerset
-                if hasattr(ss, "id") and hasattr(ss, "access_hash"):
-                    pack_id = str(ss.id)
-                    pack_name = await self._get_pack_name(ss)
-                    break
+        args = utils.get_args_raw(message).strip()
+        pack_id, pack_name = None, None
+        if reply and reply.sticker:
+            pack_id, pack_name = await self._get_pack_info(reply, need_name=True)
+        elif args:
+            pack_id = args
+            pack_name = args
         if not pack_id:
-            await utils.answer(message, self.strings("reply_sticker"))
-            return
-        entry = pack_name if pack_name else pack_id
+            return await utils.answer(message, self.strings("reply_sticker"))
         if pack_id not in self.banned_packs:
             self.banned_packs.append(pack_id)
             self._save()
-        await utils.answer(message, self.strings("pack_added").format(entry))
+        await utils.answer(message, self.strings("pack_added").format(pack_name or pack_id))
 
     @loader.command()
     async def aspackdel(self, message):
         """Убрать стикерпак из бана (ответом на стикер или по id)"""
         if not await self._check_sub():
-            await utils.answer(message, self.strings("not_sub"))
-            return
+            return await utils.answer(message, self.strings("not_sub"))
         reply = await message.get_reply_message()
         args = utils.get_args_raw(message).strip()
         target = None
         if reply and reply.sticker:
-            target = await self._get_pack_id(reply)
+            target, _ = await self._get_pack_info(reply)
         elif args:
             target = args
         if not target:
-            await utils.answer(message, self.strings("reply_sticker"))
-            return
+            return await utils.answer(message, self.strings("reply_sticker"))
         if target in self.banned_packs:
             self.banned_packs.remove(target)
             self._save()
@@ -258,23 +223,17 @@ class ChatGuardMod(loader.Module):
     async def aspacklist(self, message):
         """Список забаненных id стикерпаков"""
         if not await self._check_sub():
-            await utils.answer(message, self.strings("not_sub"))
-            return
+            return await utils.answer(message, self.strings("not_sub"))
         if not self.banned_packs:
-            await utils.answer(message, self.strings("empty"))
-            return
-        text = "\n".join([f"- <code>{p}</code>" for p in self.banned_packs])
+            return await utils.answer(message, self.strings("empty"))
+        text = "\n".join(f"- <code>{p}</code>" for p in self.banned_packs)
         await utils.answer(message, self.strings("pack_list").format(text))
 
     @loader.watcher()
     async def watcher(self, message):
-        if not self.config["enabled"]:
+        if not self.config["enabled"] or not message.sender_id or message.out:
             return
-        if not message.sender_id or message.out:
-            return
-        if message.chat_id in self.disabled_chats:
-            return
-        if not (message.is_group or message.is_private):
+        if message.chat_id in self.disabled_chats or not (message.is_group or message.is_private):
             return
         if not await self._check_sub():
             return
@@ -284,19 +243,16 @@ class ChatGuardMod(loader.Module):
 
         if self.config["links"] and re.search(r"(https?://\S+|t\.me/\S+)", raw_text):
             bad = True
-
-        if not bad and self.config["mentions"] and re.search(r"@\w{5,}", raw_text):
+        elif self.config["mentions"] and re.search(r"@\w{5,}", raw_text):
             bad = True
-
-        if not bad and message.sticker:
+        elif message.sticker:
             if self.config["stickers"]:
                 bad = True
             elif self.banned_packs:
-                pack_id = await self._get_pack_id(message)
-                if pack_id and pack_id in self.banned_packs:
+                pack_id, _ = await self._get_pack_info(message)
+                if pack_id in self.banned_packs:
                     bad = True
-
-        if not bad and raw_text and self.words:
+        elif raw_text and self.words:
             norm_text = self._norm(raw_text)
             for w in self.words:
                 norm_w = self._norm(w)
