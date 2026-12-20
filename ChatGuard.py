@@ -8,18 +8,20 @@ from telethon.tl.functions.contacts import BlockRequest
 from telethon.tl.functions.messages import GetStickerSetRequest
 
 @loader.tds
-class SmartAntiSpamMod(loader.Module):
+class ChatGuardMod(loader.Module):
+    """Умная защита чатов и лс от спама, ссылок, стикерпаков и запрещенных слов с защитой от обходов."""
+
     strings = {
-        "name": "SmartAntiSpam",
-        "cfg_enabled": "Включить/выключить анти-спам везде",
+        "name": "ChatGuard",
+        "cfg_enabled": "Включить/выключить защиту везде",
         "cfg_action": "Действие: none (только удалять), mute, ban или block (для лс)",
         "cfg_links": "Блокировать ссылки",
         "cfg_mentions": "Блокировать упоминания (@username)",
         "cfg_stickers": "Блокировать ВСЕ стикеры подряд",
-        "off": "Анти-спам выключен в этом чате (исключение добавлено)",
-        "on": "Анти-спам снова работает в этом чате",
-        "global_on": "Анти-спам включен для ВСЕХ групп и лс (исключения сброшены)",
-        "global_off": "Анти-спам полностью выключен везде",
+        "off": "Защита выключена в этом чате (исключение добавлено)",
+        "on": "Защита снова работает в этом чате",
+        "global_on": "Защита включена для ВСЕХ групп и лс (исключения сброшены)",
+        "global_off": "Защита полностью выключена везде",
         "added": "Слово добавлено в фильтр: {}",
         "removed": "Слово удалено из фильтра: {}",
         "not_found": "Не найдено в списке",
@@ -75,14 +77,14 @@ class SmartAntiSpamMod(loader.Module):
     async def client_ready(self, client, db):
         self.client = client
         self.db = db
-        self.disabled_chats = self.db.get("SmartAntiSpam", "disabled_chats", [])
-        self.words = self.db.get("SmartAntiSpam", "words", [])
-        self.banned_packs = self.db.get("SmartAntiSpam", "banned_packs", [])
+        self.disabled_chats = self.db.get("ChatGuard", "disabled_chats", [])
+        self.words = self.db.get("ChatGuard", "words", [])
+        self.banned_packs = self.db.get("ChatGuard", "banned_packs", [])
 
     def _save(self):
-        self.db.set("SmartAntiSpam", "disabled_chats", self.disabled_chats)
-        self.db.set("SmartAntiSpam", "words", self.words)
-        self.db.set("SmartAntiSpam", "banned_packs", self.banned_packs)
+        self.db.set("ChatGuard", "disabled_chats", self.disabled_chats)
+        self.db.set("ChatGuard", "words", self.words)
+        self.db.set("ChatGuard", "banned_packs", self.banned_packs)
 
     def _norm(self, text):
         text = text.lower().translate(self._homoglyphs)
@@ -112,7 +114,7 @@ class SmartAntiSpamMod(loader.Module):
 
     @loader.command()
     async def asall(self, message):
-        """Включить анти-спам для всех групп и лс (аргумент off чтобы выключить везде)"""
+        """Включить защиту для всех групп и лс (аргумент off чтобы выключить везде)"""
         args = utils.get_args_raw(message).lower().strip()
         if args == "off":
             self.config["enabled"] = False
@@ -125,7 +127,7 @@ class SmartAntiSpamMod(loader.Module):
 
     @loader.command()
     async def astoggle(self, message):
-        """Включить или выключить анти-спам в этом чате"""
+        """Включить или выключить защиту в этом чате"""
         chat_id = message.chat_id
         if chat_id in self.disabled_chats:
             self.disabled_chats.remove(chat_id)
