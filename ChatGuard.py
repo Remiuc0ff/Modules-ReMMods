@@ -11,7 +11,7 @@ from telethon.errors.rpcerrorlist import UserNotParticipantError
 
 @loader.tds
 class ChatGuardMod(loader.Module):
-    """Умная защита чатов и лс от спама, ссылок, стикерпаков и запрещенных слов с защитой от обходов."""
+    """Защита чатов и лс от спама, ссылок, стикерпаков и запрещенных слов."""
 
     strings = {
         "name": "ChatGuard",
