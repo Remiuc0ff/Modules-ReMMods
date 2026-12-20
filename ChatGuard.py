@@ -1,11 +1,13 @@
 # meta developer: @KaguraReMM
+# meta banner: https://github.com/KaguraReMM/presidential/raw/refs/heads/main/1797771578206.jpg
 
 import re
 from .. import loader, utils
 from telethon.tl.types import ChatBannedRights, DocumentAttributeSticker, InputStickerSetID
-from telethon.tl.functions.channels import EditBannedRequest
+from telethon.tl.functions.channels import EditBannedRequest, GetParticipantRequest
 from telethon.tl.functions.contacts import BlockRequest
 from telethon.tl.functions.messages import GetStickerSetRequest
+from telethon.errors.rpcerrorlist import UserNotParticipantError
 
 @loader.tds
 class ChatGuardMod(loader.Module):
@@ -32,7 +34,10 @@ class ChatGuardMod(loader.Module):
         "pack_removed": "Стикерпак убран из бана: <code>{}</code>",
         "pack_list": "Забаненные стикерпаки:\n{}",
         "reply_sticker": "Ответь этой командой на стикер из нужного пака (или укажи его id)",
+        "not_sub": "Чтобы использовать модуль, подпишись на канал @ReMMods",
     }
+
+    _channel = "ReMMods"
 
     _homoglyphs = str.maketrans({
         "a": "а", "b": "в", "c": "с", "e": "е", "h": "н", "k": "к",
@@ -77,9 +82,19 @@ class ChatGuardMod(loader.Module):
     async def client_ready(self, client, db):
         self.client = client
         self.db = db
+        self.me = await client.get_me()
         self.disabled_chats = self.db.get("ChatGuard", "disabled_chats", [])
         self.words = self.db.get("ChatGuard", "words", [])
         self.banned_packs = self.db.get("ChatGuard", "banned_packs", [])
+
+    async def _check_sub(self):
+        try:
+            await self.client(GetParticipantRequest(self._channel, self.me.id))
+            return True
+        except UserNotParticipantError:
+            return False
+        except Exception:
+            return True
 
     def _save(self):
         self.db.set("ChatGuard", "disabled_chats", self.disabled_chats)
@@ -115,6 +130,9 @@ class ChatGuardMod(loader.Module):
     @loader.command()
     async def asall(self, message):
         """Включить защиту для всех групп и лс (аргумент off чтобы выключить везде)"""
+        if not await self._check_sub():
+            await utils.answer(message, self.strings("not_sub"))
+            return
         args = utils.get_args_raw(message).lower().strip()
         if args == "off":
             self.config["enabled"] = False
@@ -128,6 +146,9 @@ class ChatGuardMod(loader.Module):
     @loader.command()
     async def astoggle(self, message):
         """Включить или выключить защиту в этом чате"""
+        if not await self._check_sub():
+            await utils.answer(message, self.strings("not_sub"))
+            return
         chat_id = message.chat_id
         if chat_id in self.disabled_chats:
             self.disabled_chats.remove(chat_id)
@@ -141,6 +162,9 @@ class ChatGuardMod(loader.Module):
     @loader.command()
     async def asadd(self, message):
         """Добавить запрещенное слово"""
+        if not await self._check_sub():
+            await utils.answer(message, self.strings("not_sub"))
+            return
         args = utils.get_args_raw(message).lower().strip()
         if not args:
             await utils.answer(message, self.strings("no_args"))
@@ -153,6 +177,9 @@ class ChatGuardMod(loader.Module):
     @loader.command()
     async def asdel(self, message):
         """Удалить запрещенное слово"""
+        if not await self._check_sub():
+            await utils.answer(message, self.strings("not_sub"))
+            return
         args = utils.get_args_raw(message).lower().strip()
         if not args:
             await utils.answer(message, self.strings("no_args"))
@@ -167,6 +194,9 @@ class ChatGuardMod(loader.Module):
     @loader.command()
     async def aslist(self, message):
         """Показать список запрещенных слов"""
+        if not await self._check_sub():
+            await utils.answer(message, self.strings("not_sub"))
+            return
         if not self.words:
             await utils.answer(message, self.strings("empty"))
             return
@@ -176,6 +206,9 @@ class ChatGuardMod(loader.Module):
     @loader.command()
     async def aspack(self, message):
         """Добавить стикерпак в бан (ответом на стикер)"""
+        if not await self._check_sub():
+            await utils.answer(message, self.strings("not_sub"))
+            return
         reply = await message.get_reply_message()
         if not reply or not reply.sticker:
             await utils.answer(message, self.strings("reply_sticker"))
@@ -201,6 +234,9 @@ class ChatGuardMod(loader.Module):
     @loader.command()
     async def aspackdel(self, message):
         """Убрать стикерпак из бана (ответом на стикер или по id)"""
+        if not await self._check_sub():
+            await utils.answer(message, self.strings("not_sub"))
+            return
         reply = await message.get_reply_message()
         args = utils.get_args_raw(message).strip()
         target = None
@@ -221,6 +257,9 @@ class ChatGuardMod(loader.Module):
     @loader.command()
     async def aspacklist(self, message):
         """Список забаненных id стикерпаков"""
+        if not await self._check_sub():
+            await utils.answer(message, self.strings("not_sub"))
+            return
         if not self.banned_packs:
             await utils.answer(message, self.strings("empty"))
             return
@@ -236,6 +275,8 @@ class ChatGuardMod(loader.Module):
         if message.chat_id in self.disabled_chats:
             return
         if not (message.is_group or message.is_private):
+            return
+        if not await self._check_sub():
             return
 
         bad = False
