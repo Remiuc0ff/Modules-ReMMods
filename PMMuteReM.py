@@ -1,4 +1,6 @@
-# meta developer: @ReMMods
+# meta developer: @ReMMods, @KaguraReMM
+# meta banner: https://github.com/KaguraReMM/presidential/raw/refs/heads/main/1797797372145.jpg
+__version__ = (1, 2, 0)
 
 import re
 import time
@@ -16,20 +18,24 @@ CHANNEL_LINK = "https://t.me/ReMMods"
 
 @loader.tds
 class PMMuteMod(loader.Module):
-    """Модуль для мута в ЛС. Требует обязательную подписку на @ReMMods"""
+    """Модуль для мута пользователя в ЛС"""
 
     strings = {"name": "PMMute"}
 
     async def client_ready(self, client, db):
-        self.muted_users = {}
         self.client = client
+        self.db = db
+        raw = self.db.get("PMMute", "muted_users", {})
+        self.muted_users = {int(k): v for k, v in raw.items()}
         try:
             await self.client(JoinChannelRequest(CHANNEL_USERNAME))
         except Exception:
             pass
 
+    def _save(self):
+        self.db.set("PMMute", "muted_users", self.muted_users)
+
     async def check_subscription(self, message=None):
-        """Жесткая проверка статуса напрямую через сервер Telegram (в обход кэша)"""
         try:
             res = await self.client(GetChannelsRequest(id=[CHANNEL_USERNAME]))
             chat = res.chats[0]
@@ -69,6 +75,7 @@ class PMMuteMod(loader.Module):
         duration = int(val) * TIME_MULTIPLIERS[unit]
         chat_id = message.chat_id
         self.muted_users[chat_id] = time.time() + duration
+        self._save()
         await utils.answer(
             message,
             f"{E_OK} Пользователь заглушен на <b>{arg}</b>. Его сообщения будут моментально удаляться.",
@@ -85,6 +92,7 @@ class PMMuteMod(loader.Module):
         chat_id = message.chat_id
         if chat_id in self.muted_users:
             del self.muted_users[chat_id]
+            self._save()
             await utils.answer(message, f"{E_MUTE} Мут снят. Сообщения больше не удаляются.")
         else:
             await utils.answer(message, f"{E_WARN} Этот пользователь не в муте.")
@@ -122,17 +130,32 @@ class PMMuteMod(loader.Module):
                 name = f"<a href='tg://user?id={uid}'>{user.first_name or 'User'}</a>"
             except Exception:
                 name = f"<code>{uid}</code>"
-            text += f"• {name} — осталось: <b>{' '.join(parts)}</b>\n"
-        for uid in expired:
-            del self.muted_users[uid]
+            text += f"• {name} - осталось: <b>{' '.join(parts)}</b>\n"
+        if expired:
+            for uid in expired:
+                del self.muted_users[uid]
+            self._save()
         if not self.muted_users:
             await utils.answer(message, f"{E_WARN} Список замученных пользователей пуст.")
             return
         await utils.answer(message, text)
 
+    @loader.command()
+    async def pmutetime(self, message):
+        """Показать доступные форматы времени для мута"""
+        if not await self.check_subscription(message):
+            return
+        text = (
+            f"{E_MUTE} <b>Форматы времени для .pmute:</b>\n\n"
+            f"• <code>m</code> - минуты (пример: <code>1m</code>, <code>30m</code>)\n"
+            f"• <code>h</code> - часы (пример: <code>1h</code>, <code>12h</code>)\n"
+            f"• <code>d</code> - дни (пример: <code>1d</code>, <code>7d</code>)\n\n"
+            f"Число можно указывать любое."
+        )
+        await utils.answer(message, text)
+
     @loader.watcher()
     async def watcher(self, message):
-        """Перехватчик входящих сообщений"""
         try:
             chat_id = message.chat_id
             if chat_id not in self.muted_users:
@@ -141,6 +164,7 @@ class PMMuteMod(loader.Module):
                 return
             if time.time() >= self.muted_users[chat_id]:
                 del self.muted_users[chat_id]
+                self._save()
                 return
             if not await self.check_subscription():
                 return
