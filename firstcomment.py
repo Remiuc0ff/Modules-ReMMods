@@ -58,6 +58,10 @@ EMOJI = {
 _CUSTOM_EMOJI_RE = re.compile(
     r'<tg-emoji\s+emoji-id=["\']?(\d+)["\']?\s*>(.*?)</tg-emoji>', re.S
 )
+_BROKEN_CLOSE_RE = re.compile(r"</\s*tg[-_]?emoji\s*>?", re.I)
+_BROKEN_OPEN_RE = re.compile(
+    r'<\s*tg[-_]?emoji\s+emoji-id=["\']?(\d+)["\']?\s*>', re.I
+)
 _TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -70,6 +74,18 @@ def _utf16_len(s: str) -> int:
     return len(s.encode("utf-16-le")) // 2
 
 
+def _normalize_custom_emoji_markup(text: str) -> str:
+    if not text:
+        return ""
+    s = str(text)
+    # Чиним повреждённые закрывающие теги вроде </tg-emoji или </tg_emoji
+    s = _BROKEN_CLOSE_RE.sub("</tg-emoji>", s)
+    # Если открывающий тег есть, но закрывающего нет до конца строки или следующего тега — закрываем
+    if "<tg-emoji" in s and "</tg-emoji>" not in s:
+        s = _BROKEN_OPEN_RE.sub(r'<tg-emoji emoji-id="\1">✨</tg-emoji>', s)
+    return s
+
+
 def _extract_arg_with_emoji(message, skip_tokens: int = 0) -> str:
     raw = message.raw_text or ""
     parts = raw.split(maxsplit=skip_tokens + 1)
@@ -79,12 +95,12 @@ def _extract_arg_with_emoji(message, skip_tokens: int = 0) -> str:
     arg = parts[skip_tokens + 1]
     start_char = raw.find(arg)
     if start_char == -1:
-        return arg
+        return _normalize_custom_emoji_markup(arg)
 
     entities = message.entities or []
     customs = [e for e in entities if isinstance(e, MessageEntityCustomEmoji)]
     if not customs:
-        return arg
+        return _normalize_custom_emoji_markup(arg)
 
     base_u16 = _utf16_len(raw[:start_char])
     arg_u16_end = base_u16 + _utf16_len(arg)
@@ -102,42 +118,46 @@ def _extract_arg_with_emoji(message, skip_tokens: int = 0) -> str:
         repls.append((rel_start, rel_end, e.document_id, char))
 
     if not repls:
-        return arg
+        return _normalize_custom_emoji_markup(arg)
 
     chunks = []
     cursor = 0
     for rel_start, rel_end, doc_id, char in repls:
         chunks.append(arg_u16[cursor:rel_start].decode("utf-16-le", errors="replace"))
-        chunks.append(f'<tg-emoji emoji-id="{doc_id}">{char}</tg_emoji>')
+        chunks.append(f'<tg-emoji emoji-id="{doc_id}">{char}</tg-emoji>')
         cursor = rel_end
     chunks.append(arg_u16[cursor:].decode("utf-16-le", errors="replace"))
-    return "".join(chunks)
+    return _normalize_custom_emoji_markup("".join(chunks))
 
 
 def _format_preview(text: str) -> str:
+    norm = _normalize_custom_emoji_markup(text)
     out = []
     pos = 0
-    for m in _CUSTOM_EMOJI_RE.finditer(text):
-        out.append(utils.escape_html(text[pos : m.start()]))
+    for m in _CUSTOM_EMOJI_RE.finditer(norm):
+        out.append(utils.escape_html(norm[pos : m.start()]))
         doc_id = m.group(1)
-        inner = utils.escape_html(_TAG_RE.sub("", m.group(2)) or "✨")
+        inner = utils.escape_html(_TAG_RE.sub("", m.group(2)).strip() or "✨")
         out.append(f'<tg-emoji emoji-id="{doc_id}">{inner}</tg-emoji>')
         pos = m.end()
-    out.append(utils.escape_html(text[pos:]))
+    tail = norm[pos:]
+    tail = _BROKEN_OPEN_RE.sub(r'<tg-emoji emoji-id="\1">✨</tg-emoji>', tail)
+    out.append(utils.escape_html(tail))
     return "".join(out)
 
 
 def _render_custom_emojis(text: str):
+    norm = _normalize_custom_emoji_markup(text)
     entities = []
     out = []
     pos = 0
 
-    for m in _CUSTOM_EMOJI_RE.finditer(text):
-        before = _TAG_RE.sub("", text[pos : m.start()])
+    for m in _CUSTOM_EMOJI_RE.finditer(norm):
+        before = _TAG_RE.sub("", norm[pos : m.start()])
         out.append(before)
 
         doc_id = int(m.group(1))
-        inner = _TAG_RE.sub("", m.group(2)) or "✨"
+        inner = _TAG_RE.sub("", m.group(2)).strip() or "✨"
         offset = _utf16_len("".join(out))
         out.append(inner)
         entities.append(
@@ -149,7 +169,8 @@ def _render_custom_emojis(text: str):
         )
         pos = m.end()
 
-    out.append(_TAG_RE.sub("", text[pos:]))
+    tail = _BROKEN_OPEN_RE.sub("✨", norm[pos:])
+    out.append(_TAG_RE.sub("", tail))
     return "".join(out), entities
 
 
@@ -265,8 +286,8 @@ class FirstCommentMod(loader.Module):
         self._sub_lock = asyncio.Lock()
         self._me_id = None
         self._channel_set = set()
-        self._linked_to_channel = {}  # bare_discussion_id -> bare_channel_id
-        self._channel_to_linked = {}  # bare_channel_id -> bare_discussion_id
+        self._linked_to_channel = {}
+        self._channel_to_linked = {}
 
     async def client_ready(self, client, db):
         self.client = client
@@ -732,7 +753,8 @@ class FirstCommentMod(loader.Module):
     def _get_texts_for_channel(self, bare_ch: str) -> list:
         marked = int(f"-100{bare_ch}")
         ch_texts = self.channel_texts.get(self._ch_key(marked))
-        return list(ch_texts) if ch_texts else list(self.config["texts"] or [])
+        raw_list = list(ch_texts) if ch_texts else list(self.config["texts"] or [])
+        return [_normalize_custom_emoji_markup(str(t)) for t in raw_list]
 
     async def _send_comment_raw(self, peer, reply_to_id: int, texts: list, bare_ch: str):
         chosen = random.choice(texts)
@@ -859,7 +881,6 @@ class FirstCommentMod(loader.Module):
         if delay > 0:
             await asyncio.sleep(delay)
         elif bare_chat in self._channel_to_linked:
-            # Даём Fast Path 200 мс, чтобы успеть отправить без лишнего API-запроса
             await asyncio.sleep(0.2)
             if post_key in self._commented_posts:
                 return
