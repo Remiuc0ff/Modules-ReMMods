@@ -19,7 +19,7 @@ from telethon.errors import (
     UserBannedInChannelError,
     UserNotParticipantError,
 )
-from telethon.tl.functions.channels import GetParticipantRequest
+from telethon.tl.functions.channels import GetFullChannelRequest, GetParticipantRequest
 from telethon.tl.functions.messages import GetDiscussionMessageRequest
 from telethon.tl.types import Channel, MessageEntityCustomEmoji
 from telethon.utils import get_peer_id
@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 SUB_CHANNEL = "ReMMods"
 DB_KEY = "FirstComment"
 SUB_CACHE_TTL = 120.0
+SUB_FAIL_TTL = 15.0
 
 EMOJI = {
     "rocket": ("🚀", 5408942187490610930),
@@ -107,7 +108,7 @@ def _extract_arg_with_emoji(message, skip_tokens: int = 0) -> str:
     cursor = 0
     for rel_start, rel_end, doc_id, char in repls:
         chunks.append(arg_u16[cursor:rel_start].decode("utf-16-le", errors="replace"))
-        chunks.append(f'<tg-emoji emoji-id="{doc_id}">{char}</tg-emoji>')
+        chunks.append(f'<tg-emoji emoji-id="{doc_id}">{char}</tg_emoji>')
         cursor = rel_end
     chunks.append(arg_u16[cursor:].decode("utf-16-le", errors="replace"))
     return "".join(chunks)
@@ -185,12 +186,12 @@ def _fmt_time(ts) -> str:
 
 @loader.tds
 class FirstCommentMod(loader.Module):
-    """Автокомментарии под постами в каналах"""
+    """Автокомментарии под постами в каналах (ускоренная версия)"""
 
     strings = {
         "name": "FirstComment",
         "no_sub": (
-            f"{_ce('warn')} <b>Для использования модуля нужна подписка на канал разработчика!</b>\n"
+            f"{_ce('warn')} <b>Для использования модуля нужна обязательная подписка на канал разработчика!</b>\n"
             f"{_ce('link')} Подпишись: https://t.me/{SUB_CHANNEL}"
         ),
         "enabled": f"{_ce('check')} <b>Автокомментарии включены.</b>",
@@ -213,6 +214,7 @@ class FirstCommentMod(loader.Module):
         "del_panel": f"{_ce('cross')} <b>Выбери канал для удаления</b>\n<i>Вместе с каналом очистятся и его личные тексты.</i>",
         "help": (
             f"{_ce('rocket')} <b>Инструкция FirstComment</b>\n\n"
+            f"{_ce('link')} <b>Обязательная подписка:</b> https://t.me/{SUB_CHANNEL}\n\n"
             f"{_ce('pin')} <b>Каналы:</b>\n"
             "• <code>.fcadd @chan / id</code> - добавить канал\n"
             "• <code>.fcdel</code> - панель удаления каналов\n"
@@ -228,6 +230,9 @@ class FirstCommentMod(loader.Module):
             "• <code>.fcclearalltexts</code> - очистить вообще все тексты (общие и всех каналов)\n\n"
             f"{_ce('gear')} <b>Настройки:</b>\n"
             "• <code>.fcdelay сек</code> - задержка перед отправкой (0-60)\n\n"
+            f"{_ce('warn')} <b>Важно для скорости:</b> чтобы комментарии отправлялись быстрее, "
+            "нужно состоять в группе обсуждений канала. Если не быть в группе, "
+            "отправка может задержаться.\n\n"
             f"{_ce('bulb')} <b>Примеры:</b>\n"
             "• Обычный текст: <code>.fctext Первый пост</code>\n"
             f"• С прем-эмодзи: <code>.fctext Первый</code> {_ce('rocket')} - просто вставь эмодзи прямо в сообщение"
@@ -253,9 +258,15 @@ class FirstCommentMod(loader.Module):
                 validator=loader.validators.Float(minimum=0.0, maximum=60.0),
             ),
         )
-        self._seen_groups = deque(maxlen=64)
-        self._sub_ok_until = 0.0
+        self._seen_groups = deque(maxlen=128)
+        self._commented_posts = deque(maxlen=256)
+        self._sub_ok = False
+        self._sub_check_until = 0.0
+        self._sub_lock = asyncio.Lock()
         self._me_id = None
+        self._channel_set = set()
+        self._linked_to_channel = {}  # bare_discussion_id -> bare_channel_id
+        self._channel_to_linked = {}  # bare_channel_id -> bare_discussion_id
 
     async def client_ready(self, client, db):
         self.client = client
@@ -268,22 +279,59 @@ class FirstCommentMod(loader.Module):
         self.channel_meta = dict(db.get(DB_KEY, "channel_meta", {}))
         self.last_sent = dict(db.get(DB_KEY, "last_sent", {}))
 
-    async def _check_sub(self) -> bool:
-        now = time.monotonic()
-        if now < self._sub_ok_until:
-            return True
+        self._rebuild_channel_set()
+        asyncio.create_task(self._warm_up())
+
+    def _rebuild_channel_set(self):
+        self._channel_set = {_bare_id(c) for c in self.channels}
+
+    async def _warm_up(self):
+        await self._check_sub()
+        for cid in list(self.channels):
+            await self._resolve_linked_chat(cid)
+
+    async def _resolve_linked_chat(self, cid: int):
+        bare_ch = _bare_id(cid)
         try:
-            me_id = self._me_id or (await self.client.get_me()).id
-            self._me_id = me_id
-            await self.client(GetParticipantRequest(SUB_CHANNEL, me_id))
-            self._sub_ok_until = now + SUB_CACHE_TTL
-            return True
-        except UserNotParticipantError:
-            self._sub_ok_until = 0.0
-            return False
+            ent = await self.client.get_input_entity(cid)
+            full = await self.client(GetFullChannelRequest(ent))
+            linked_id = getattr(full.full_chat, "linked_chat_id", None)
+            if linked_id:
+                bare_linked = _bare_id(linked_id)
+                self._linked_to_channel[bare_linked] = bare_ch
+                self._channel_to_linked[bare_ch] = bare_linked
         except Exception as e:
-            logger.warning("FirstComment sub check: %s", e)
-            return True
+            logger.debug("FirstComment linked chat resolve for %s: %s", cid, e)
+
+    async def _check_sub(self, force: bool = False) -> bool:
+        now = time.monotonic()
+        if not force and now < self._sub_check_until:
+            return self._sub_ok
+
+        async with self._sub_lock:
+            now = time.monotonic()
+            if not force and now < self._sub_check_until:
+                return self._sub_ok
+            try:
+                me_id = self._me_id or (await self.client.get_me()).id
+                self._me_id = me_id
+                await self.client(GetParticipantRequest(SUB_CHANNEL, me_id))
+                self._sub_ok = True
+                self._sub_check_until = now + SUB_CACHE_TTL
+                return True
+            except UserNotParticipantError:
+                self._sub_ok = False
+                self._sub_check_until = now + SUB_FAIL_TTL
+                return False
+            except FloodWaitError as e:
+                self._sub_ok = False
+                self._sub_check_until = now + min(float(e.seconds), 60.0)
+                return False
+            except Exception as e:
+                logger.warning("FirstComment sub check failed: %s", e)
+                self._sub_ok = False
+                self._sub_check_until = now + SUB_FAIL_TTL
+                return False
 
     def _save_meta(self, cid: int, ent):
         key = str(_marked_id(cid))
@@ -367,8 +415,7 @@ class FirstCommentMod(loader.Module):
             raise
 
     def _has_channel(self, chat_id: int) -> bool:
-        target = _bare_id(chat_id)
-        return any(_bare_id(c) == target for c in self.channels)
+        return _bare_id(chat_id) in self._channel_set
 
     def _ch_key(self, chat_id: int) -> str:
         target = _bare_id(chat_id)
@@ -387,6 +434,10 @@ class FirstCommentMod(loader.Module):
             return False
 
         self.channels.remove(match)
+        self._rebuild_channel_set()
+        linked = self._channel_to_linked.pop(target, None)
+        if linked:
+            self._linked_to_channel.pop(linked, None)
         self.db.set(DB_KEY, "channels", self.channels)
 
         for store, key_name in (
@@ -419,6 +470,10 @@ class FirstCommentMod(loader.Module):
         return rows
 
     async def _cb_del(self, call, cid: int):
+        if not await self._check_sub():
+            await call.answer(f"Подпишись на @{SUB_CHANNEL}!", alert=True)
+            return
+
         label = await self._channel_display(cid)
         self._remove_channel_data(cid)
 
@@ -436,6 +491,9 @@ class FirstCommentMod(loader.Module):
         )
 
     async def _cb_close(self, call):
+        if not await self._check_sub():
+            await call.answer(f"Подпишись на @{SUB_CHANNEL}!", alert=True)
+            return
         await call.delete()
 
     @loader.command(ru_doc="Инструкция по использованию модуля")
@@ -473,7 +531,9 @@ class FirstCommentMod(loader.Module):
             return await utils.answer(message, self.strings["already"].format(label))
 
         self.channels.append(cid)
+        self._rebuild_channel_set()
         self.db.set(DB_KEY, "channels", self.channels)
+        asyncio.create_task(self._resolve_linked_chat(cid))
         await utils.answer(message, self.strings["added"].format(label))
 
     @loader.command(ru_doc="[<@username/id>] - панель удаления или удалить канал")
@@ -669,22 +729,28 @@ class FirstCommentMod(loader.Module):
         self.config["delay"] = val
         await utils.answer(message, self.strings["delay_set"].format(val))
 
-    async def _send_comment(self, msg_obj, texts: list, chat_id: int):
+    def _get_texts_for_channel(self, bare_ch: str) -> list:
+        marked = int(f"-100{bare_ch}")
+        ch_texts = self.channel_texts.get(self._ch_key(marked))
+        return list(ch_texts) if ch_texts else list(self.config["texts"] or [])
+
+    async def _send_comment_raw(self, peer, reply_to_id: int, texts: list, bare_ch: str):
         chosen = random.choice(texts)
         plain, ents = _render_custom_emojis(chosen)
         await self.client.send_message(
-            msg_obj.peer_id,
+            peer,
             plain,
             formatting_entities=ents or None,
-            reply_to=msg_obj.id,
+            reply_to=reply_to_id,
         )
         now = time.time()
-        self.last_sent[str(_marked_id(chat_id))] = now
+        self.last_sent[f"-100{bare_ch}"] = now
         self.last_sent["_global"] = now
         self.db.set(DB_KEY, "last_sent", self.last_sent)
 
     async def _get_discussion(self, peer, msg_id: int, retry: bool):
-        for attempt in range(2 if retry else 1):
+        delays = (0.05, 0.1, 0.2, 0.3) if retry else ()
+        for attempt in range(len(delays) + 1):
             try:
                 disc = await self.client(
                     GetDiscussionMessageRequest(peer=peer, msg_id=msg_id)
@@ -692,21 +758,89 @@ class FirstCommentMod(loader.Module):
                 if disc.messages:
                     return disc.messages[0]
             except MsgIdInvalidError:
-                if attempt == 0 and retry:
-                    await asyncio.sleep(0.5)
-                    continue
-                return None
-            if attempt == 0 and retry:
-                await asyncio.sleep(0.5)
+                pass
+            if attempt < len(delays):
+                await asyncio.sleep(delays[attempt])
         return None
 
-    @loader.watcher("only_channels")
+    @loader.watcher()
     async def watcher(self, message):
         if not self.active or not self.channels or getattr(message, "action", None):
             return
 
-        chat_id = int(utils.get_chat_id(message))
-        if not self._has_channel(chat_id):
+        chat_id = utils.get_chat_id(message)
+        if not chat_id:
+            return
+        bare_chat = _bare_id(chat_id)
+
+        # 1. FAST PATH: пост переслан напрямую в привязанный чат комментариев
+        if bare_chat in self._linked_to_channel:
+            fwd = getattr(message, "fwd_from", None)
+            if not fwd or not getattr(fwd, "channel_post", None):
+                return
+
+            expected_ch = self._linked_to_channel[bare_chat]
+            from_id = getattr(fwd, "from_id", None)
+            fwd_bare = (
+                _bare_id(get_peer_id(from_id))
+                if from_id is not None
+                else (_bare_id(message.sender_id) if message.sender_id else None)
+            )
+            if fwd_bare != expected_ch:
+                return
+
+            post_key = (expected_ch, fwd.channel_post)
+            if post_key in self._commented_posts:
+                return
+
+            if message.grouped_id:
+                if message.grouped_id in self._seen_groups:
+                    return
+                self._seen_groups.append(message.grouped_id)
+
+            if not await self._check_sub():
+                return
+
+            texts = self._get_texts_for_channel(expected_ch)
+            if not texts:
+                return
+
+            self._commented_posts.append(post_key)
+
+            delay = self.config["delay"]
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+            peer = message.input_chat or message.peer_id
+            try:
+                await self._send_comment_raw(peer, message.id, texts, expected_ch)
+            except FloodWaitError as e:
+                if e.seconds <= 60:
+                    await asyncio.sleep(e.seconds)
+                    try:
+                        await self._send_comment_raw(peer, message.id, texts, expected_ch)
+                    except Exception:
+                        pass
+            except (
+                ChatWriteForbiddenError,
+                MsgIdInvalidError,
+                ChannelPrivateError,
+                UserBannedInChannelError,
+            ):
+                pass
+            except Exception as e:
+                logger.exception("FirstComment fast-path error in %s: %s", expected_ch, e)
+            return
+
+        # 2. FALLBACK PATH: пост в самом канале (если чат обсуждений не в кеше/не привязан)
+        if bare_chat not in self._channel_set:
+            return
+
+        if not getattr(message, "is_channel", False) or getattr(message, "is_group", False):
+            return
+
+        post_key = (bare_chat, message.id)
+        if post_key in self._commented_posts:
             return
 
         if message.grouped_id:
@@ -717,36 +851,50 @@ class FirstCommentMod(loader.Module):
         if not await self._check_sub():
             return
 
-        ch_texts = self.channel_texts.get(self._ch_key(chat_id))
-        texts = list(ch_texts) if ch_texts else list(self.config["texts"] or [])
+        texts = self._get_texts_for_channel(bare_chat)
         if not texts:
             return
 
         delay = self.config["delay"]
         if delay > 0:
             await asyncio.sleep(delay)
+        elif bare_chat in self._channel_to_linked:
+            # Даём Fast Path 200 мс, чтобы успеть отправить без лишнего API-запроса
+            await asyncio.sleep(0.2)
+            if post_key in self._commented_posts:
+                return
+
+        if post_key in self._commented_posts:
+            return
+        self._commented_posts.append(post_key)
 
         try:
             msg_obj = await self._get_discussion(
-                message.chat_id, message.id, retry=(delay == 0)
+                message.input_chat or message.chat_id,
+                message.id,
+                retry=(delay == 0),
             )
             if not msg_obj:
                 return
             try:
-                await self._send_comment(msg_obj, texts, chat_id)
+                await self._send_comment_raw(msg_obj.peer_id, msg_obj.id, texts, bare_chat)
             except FloodWaitError as e:
                 if e.seconds <= 60:
                     await asyncio.sleep(e.seconds)
-                    await self._send_comment(msg_obj, texts, chat_id)
+                    await self._send_comment_raw(msg_obj.peer_id, msg_obj.id, texts, bare_chat)
         except FloodWaitError as e:
             if e.seconds <= 60:
                 await asyncio.sleep(e.seconds)
                 try:
                     msg_obj = await self._get_discussion(
-                        message.chat_id, message.id, retry=False
+                        message.input_chat or message.chat_id,
+                        message.id,
+                        retry=False,
                     )
                     if msg_obj:
-                        await self._send_comment(msg_obj, texts, chat_id)
+                        await self._send_comment_raw(
+                            msg_obj.peer_id, msg_obj.id, texts, bare_chat
+                        )
                 except (
                     ChatWriteForbiddenError,
                     MsgIdInvalidError,
